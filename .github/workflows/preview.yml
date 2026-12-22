@@ -1,0 +1,89 @@
+name: Preview a contribute-site PR
+
+run-name: 'Preview PR #${{ inputs.pr }}'
+
+on:
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: Pull request number in cncf/contribute-site
+        required: true
+        type: number
+        default: 487
+
+permissions: {}
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  address:
+    runs-on: ubuntu-latest
+    permissions:
+      pages: read
+    outputs:
+      origin: ${{ steps.pages.outputs.origin }}
+      base_path: ${{ steps.pages.outputs.base_path }}
+    steps:
+      - id: pages
+        uses: actions/configure-pages@v6
+
+  # Runs code from the pull request, so it only gets read access.
+  build:
+    needs: address
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: cncf/contribute-site
+          ref: refs/pull/${{ inputs.pr }}/head
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+      - name: Build
+        env:
+          PREVIEW_URL: ${{ needs.address.outputs.origin }}
+          PREVIEW_BASE_URL: ${{ needs.address.outputs.base_path }}/
+        run: |
+          cat > preview.config.mjs <<'EOF'
+          // Wraps the site's own config so any PR can be built for a preview address.
+          import base from './docusaurus.config.js';
+
+          const presets = base.presets.map((preset) => {
+            if (!Array.isArray(preset) || preset[0] !== 'classic') return preset;
+            // Keep preview visits out of the CNCF's analytics.
+            const { googleTagManager, gtag, ...options } = preset[1];
+            return [preset[0], options];
+          });
+
+          export default {
+            ...base,
+            presets,
+            url: process.env.PREVIEW_URL,
+            baseUrl: process.env.PREVIEW_BASE_URL,
+            noIndex: true, // Keep drafts out of search engines.
+          };
+          EOF
+          npm ci
+          npm run sync:techdocs
+          npx docusaurus build --config preview.config.mjs
+      - uses: actions/upload-pages-artifact@v5
+        with:
+          path: build
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v5
