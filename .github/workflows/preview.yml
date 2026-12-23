@@ -1,15 +1,15 @@
-name: Preview a contribute-site PR
+name: Preview contribute-site PRs
 
-run-name: 'Preview PR #${{ inputs.pr }}'
+run-name: 'Preview PR ${{ inputs.prs }}'
 
 on:
   workflow_dispatch:
     inputs:
-      pr:
-        description: Pull request number in cncf/contribute-site
+      prs:
+        description: Pull request numbers in cncf/contribute-site, separated by commas (8 at most)
         required: true
-        type: number
-        default: 487
+        type: string
+        default: '487'
 
 permissions: {}
 
@@ -18,36 +18,59 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  address:
+  prepare:
     runs-on: ubuntu-latest
     permissions:
       pages: read
     outputs:
+      prs: ${{ steps.list.outputs.prs }}
       origin: ${{ steps.pages.outputs.origin }}
       base_path: ${{ steps.pages.outputs.base_path }}
     steps:
+      - id: list
+        name: Read the list of pull requests
+        env:
+          PRS: ${{ inputs.prs }}
+        run: |
+          list=$(tr -d '[:space:]#' <<< "$PRS")
+          if ! [[ "$list" =~ ^[1-9][0-9]*(,[1-9][0-9]*)*$ ]]; then
+            echo '::error::Enter pull request numbers separated by commas, such as 487,490.'
+            exit 1
+          fi
+          prs=$(jq -Rc 'split(",") | reduce .[] as $n ([]; if index($n) then . else . + [$n] end)' <<< "$list")
+          # GitHub Pages allows 1 GB for the whole site, and each preview takes about 100 MB.
+          if [ "$(jq length <<< "$prs")" -gt 8 ]; then
+            echo '::error::Enter 8 pull requests at most.'
+            exit 1
+          fi
+          echo "prs=$prs" >> "$GITHUB_OUTPUT"
       - id: pages
         uses: actions/configure-pages@v6
 
   # Runs code from the pull request, so it only gets read access.
   build:
-    needs: address
+    needs: prepare
+    name: build (PR ${{ matrix.pr }})
     runs-on: ubuntu-latest
     permissions:
       contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        pr: ${{ fromJSON(needs.prepare.outputs.prs) }}
     steps:
       - uses: actions/checkout@v7
         with:
           repository: cncf/contribute-site
-          ref: refs/pull/${{ inputs.pr }}/head
+          ref: refs/pull/${{ matrix.pr }}/head
           persist-credentials: false
       - uses: actions/setup-node@v7
         with:
           node-version: 22
       - name: Build
         env:
-          PREVIEW_URL: ${{ needs.address.outputs.origin }}
-          PREVIEW_BASE_URL: ${{ needs.address.outputs.base_path }}/
+          PREVIEW_URL: ${{ needs.prepare.outputs.origin }}
+          PREVIEW_BASE_URL: ${{ needs.prepare.outputs.base_path }}/${{ matrix.pr }}/
         run: |
           cat > preview.config.mjs <<'EOF'
           // Wraps the site's own config so any PR can be built for a preview address.
@@ -70,13 +93,78 @@ jobs:
           EOF
           npm ci
           npm run sync:techdocs
-          npx docusaurus build --config preview.config.mjs
+          npx docusaurus build --config preview.config.mjs --out-dir "preview/${{ matrix.pr }}"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: preview-${{ matrix.pr }}
+          path: preview
+          retention-days: 1
+
+  # Puts the previews that built into one site, even if another one failed.
+  assemble:
+    needs: [prepare, build]
+    if: ${{ !cancelled() && needs.prepare.result == 'success' }}
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: preview-*
+          path: site
+          merge-multiple: true
+      - name: Add the list of previews
+        env:
+          PRS: ${{ needs.prepare.outputs.prs }}
+          BASE_PATH: ${{ needs.prepare.outputs.base_path }}
+        run: |
+          first=
+          items=
+          for pr in $(jq -r '.[]' <<< "$PRS"); do
+            [ -f "site/$pr/index.html" ] || continue
+            first=${first:-$pr}
+            items+="<li><a href=\"$pr/\">Preview of PR $pr</a> (<a href=\"https://github.com/cncf/contribute-site/pull/$pr\">pull request on GitHub</a>)</li>"
+          done
+          if [ -z "$first" ]; then
+            echo '::error::No pull request could be built.'
+            exit 1
+          fi
+          cat > site/index.html <<EOF
+          <!doctype html>
+          <html lang="en">
+          <meta charset="utf-8">
+          <meta name="viewport" content="width=device-width">
+          <meta name="robots" content="noindex">
+          <title>contribute-site previews</title>
+          <h1>contribute-site previews</h1>
+          <ul>$items</ul>
+          </html>
+          EOF
+          # Links without a PR number go to the first preview in the list.
+          cat > site/404.html <<EOF
+          <!doctype html>
+          <html lang="en">
+          <meta charset="utf-8">
+          <meta name="viewport" content="width=device-width">
+          <meta name="robots" content="noindex">
+          <title>Page not found</title>
+          <h1>Page not found</h1>
+          <p><a href="$BASE_PATH/">See the available previews</a></p>
+          <script>
+            const base = '$BASE_PATH/';
+            const path = location.pathname.slice(base.length);
+            if (location.pathname.startsWith(base) && !/^[0-9]+(\/|\$)/.test(path)) {
+              location.replace(base + '$first/' + path + location.search + location.hash);
+            }
+          </script>
+          </html>
+          EOF
       - uses: actions/upload-pages-artifact@v5
         with:
-          path: build
+          path: site
 
   deploy:
-    needs: build
+    needs: assemble
+    if: ${{ !cancelled() && needs.assemble.result == 'success' }}
     runs-on: ubuntu-latest
     permissions:
       pages: write
